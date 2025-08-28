@@ -1,0 +1,18 @@
+[Unit]
+Description=Gunicorn (ASGI) for {{ app_name }}
+After=network.target
+
+[Service]
+User={{ app_user }}
+Group={{ app_group }}
+WorkingDirectory={{ django_project_dir }}
+EnvironmentFile={{ env_dir }}/{{ app_name }}.env
+ExecStart={{ venv_dir }}/bin/gunicorn -k uvicorn.workers.UvicornWorker -w {{ gunicorn_workers }} -b 127.0.0.1:{{ listen_port }} {{ asgi_module }}
+Restart=always
+RestartSec=5
+TimeoutStartSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

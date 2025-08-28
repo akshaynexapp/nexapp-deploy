@@ -1,0 +1,480 @@
+- name: Deploy Django app (nexappcontroller) to EC2
+  hosts: prod
+  become: true
+  vars:
+    runtime_settings_module: "nxc_runtime_settings"
+
+  vars_files:
+    - inventories/prod/group_vars/prod.yml
+    - inventories/prod/group_vars/vault.yml
+
+  pre_tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+  tasks:
+    # --- Base packages ---------------------------------------------------------
+    - name: Install base packages
+      ansible.builtin.apt:
+        name:
+          - git
+          - python3
+          - python3-venv
+          - python3-pip
+          - python3-psycopg2            # Needed by community.postgresql modules
+          - build-essential
+          - pkg-config
+          - gcc
+          - libpq-dev
+          - nginx
+          - openssh-client
+          - acl
+        state: present
+
+    # GIS & WeasyPrint libs (OpenWISP deps)
+    - name: Install GIS and WeasyPrint native libraries
+      ansible.builtin.apt:
+        update_cache: true
+        name:
+          - gdal-bin
+          - libgdal-dev
+          - libgeos-dev
+          - proj-bin
+          - libproj-dev
+          - libcairo2
+          - libpango-1.0-0
+          - libpangocairo-1.0-0
+          - libpangoft2-1.0-0
+          - libgdk-pixbuf-2.0-0
+          - libharfbuzz0b
+          - libfreetype6
+          - libjpeg-turbo8
+          - libpng16-16
+          - libffi-dev
+          - fonts-dejavu-core
+          - fonts-liberation
+        state: present
+
+    # --- PostgreSQL + PostGIS --------------------------------------------------
+    - name: Install PostgreSQL + PostGIS
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - postgresql-contrib
+          - postgis
+        state: present
+        update_cache: true
+
+    - name: Ensure PostgreSQL is running
+      ansible.builtin.systemd:
+        name: postgresql
+        state: started
+        enabled: true
+
+    - name: Ensure DB user exists
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: nexappuser
+        password: "admin"
+        state: present
+        role_attr_flags: LOGIN
+        login_unix_socket: /var/run/postgresql
+
+    - name: Create app database
+      become_user: postgres
+      community.postgresql.postgresql_db:
+        name: nexappdb
+        owner: nexappuser
+        encoding: UTF8
+        lc_collate: en_US.UTF-8
+        lc_ctype: en_US.UTF-8
+        template: template0
+        state: present
+        login_unix_socket: /var/run/postgresql
+
+    - name: Enable PostGIS extension
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: nexappdb
+        query: "CREATE EXTENSION IF NOT EXISTS postgis;"
+        login_unix_socket: /var/run/postgresql
+
+    - name: Ensure public schema owner and privileges
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: nexappdb
+        query: "ALTER SCHEMA public OWNER TO nexappuser;"
+        login_unix_socket: /var/run/postgresql
+
+    - name: Grant CREATE/USAGE on schema public to app user
+      become_user: postgres
+      community.postgresql.postgresql_privs:
+        db: nexappdb
+        type: schema
+        objs: public
+        roles: nexappuser
+        privs: CREATE,USAGE
+        state: present
+        login_unix_socket: /var/run/postgresql
+
+    - name: Set search_path of role to public
+      become_user: postgres
+      community.postgresql.postgresql_query:
+        db: nexappdb
+        query: "ALTER ROLE nexappuser SET search_path TO public;"
+        login_unix_socket: /var/run/postgresql
+
+    # --- Redis -----------------------------------------------------------------
+    - name: Install Redis server
+      ansible.builtin.apt:
+        name: redis-server
+        state: present
+        update_cache: true
+
+    - name: Ensure Redis is running
+      ansible.builtin.systemd:
+        name: redis-server
+        state: started
+        enabled: true
+
+    # --- App system user & dirs ------------------------------------------------
+    - name: Create app user
+      ansible.builtin.user:
+        name: "{{ app_user }}"
+        system: true
+        create_home: true
+        shell: /bin/bash
+
+    - name: Create directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0755"
+      loop:
+        - "{{ app_dir }}"
+        - "{{ src_dir }}"
+        - "{{ venv_dir }}"
+        - "{{ run_dir }}"
+        - "{{ log_dir }}"
+        - "{{ env_dir }}"
+        - "/opt/nexappcontroller/static"
+        - "/opt/nexappcontroller/media"
+
+    - name: Write environment file
+      ansible.builtin.template:
+        src: "templates/env.j2"
+        dest: "{{ env_dir }}/{{ app_name }}.env"
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0640"
+
+    # --- Git deploy key & known_hosts -----------------------------------------
+    - name: Ensure .ssh directory for app user
+      ansible.builtin.file:
+        path: "/home/{{ app_user }}/.ssh"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0700"
+
+    - name: Remove any old malformed key
+      ansible.builtin.file:
+        path: "/home/{{ app_user }}/.ssh/id_ed25519"
+        state: absent
+
+    - name: Install deploy key (from base64)
+      ansible.builtin.copy:
+        content: "{{ git_deploy_key_b64 | b64decode }}"
+        dest: "/home/{{ app_user }}/.ssh/id_ed25519"
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0600"
+
+    - name: Ensure github.com is in known_hosts
+      ansible.builtin.known_hosts:
+        name: github.com
+        key: "{{ lookup('ansible.builtin.pipe', 'ssh-keyscan -t rsa,ecdsa,ed25519 github.com 2>/dev/null') }}"
+        path: "/home/{{ app_user }}/.ssh/known_hosts"
+        state: present
+        hash_host: true
+
+
+    - name: Add github.com to known_hosts
+      ansible.builtin.known_hosts:
+        name: "github.com"
+        key: "{{ lookup('ansible.builtin.pipe', 'ssh-keyscan -t rsa,ecdsa,ed25519 github.com 2>/dev/null') }}"
+        path: "/home/{{ app_user }}/.ssh/known_hosts"
+        state: present
+        hash_host: true
+
+    # --- Git checkout ----------------------------------------------------------
+    - name: Checkout / update repo
+      ansible.builtin.git:
+        repo: "{{ repo_url }}"
+        dest: "{{ src_dir }}"
+        version: "{{ repo_branch }}"
+        force: true
+        accept_hostkey: true
+        key_file: "/home/{{ app_user }}/.ssh/id_ed25519"
+      become_user: "{{ app_user }}"
+      tags: [deploy]
+
+    # --- Locate manage.py & settings ------------------------------------------
+    - name: Locate manage.py
+      ansible.builtin.find:
+        paths: "{{ src_dir }}"
+        patterns: "manage.py"
+        file_type: file
+        recurse: true
+      register: managepy_search
+
+    - name: Fail if manage.py not found
+      ansible.builtin.fail:
+        msg: "manage.py not found under {{ src_dir }}"
+      when: managepy_search.matched|int == 0
+
+    - name: Set django_project_dir fact
+      ansible.builtin.set_fact:
+        django_project_dir: "{{ managepy_search.files[0].path | dirname }}"
+
+    # --- Python venv & dependencies -------------------------------------------
+    - name: Create Python venv
+      ansible.builtin.command:
+        cmd: "python3 -m venv {{ venv_dir }}"
+        creates: "{{ venv_dir }}/bin/activate"
+      become_user: "{{ app_user }}"
+
+    - name: Upgrade pip tooling
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/pip install --upgrade pip setuptools wheel"
+      become_user: "{{ app_user }}"
+
+    - name: Install Python requirements from repo (if present)
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/pip install -r requirements-deploy.txt"
+        chdir: "{{ src_dir }}"
+      become_user: "{{ app_user }}"
+      tags: [deploy]
+      ignore_errors: true  # in case file doesn't exist
+
+    - name: Render VCS requirements from your forks
+      ansible.builtin.template:
+        src: "templates/requirements-vcs.txt.j2"
+        dest: "{{ app_dir }}/requirements-vcs.txt"
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0644"
+
+    - name: Install VCS requirements (your forks)
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/pip install --upgrade --no-cache-dir -r {{ app_dir }}/requirements-vcs.txt"
+      environment:
+        GIT_SSH_COMMAND: "ssh -i /home/{{ app_user }}/.ssh/id_ed25519 -o IdentitiesOnly=yes"
+      become_user: "{{ app_user }}"
+      tags: [deploy]
+
+    - name: Install openwisp-controller from source (editable)
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/pip install -e {{ src_dir }}"
+      become_user: "{{ app_user }}"
+      tags: [deploy]
+
+    # --- Runtime settings shim -------------------------------------------------
+    - name: Create runtime settings (imports tests.openwisp2.settings)
+      ansible.builtin.copy:
+        dest: "{{ django_project_dir }}/nxc_runtime_settings.py"
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0644"
+        content: |
+          from tests.openwisp2.settings import *  # noqa
+          import os
+
+          # Use DATABASE_URL if present; ensure PostGIS engine
+          DATABASE_URL = os.getenv("DATABASE_URL", "")
+          if DATABASE_URL:
+              import dj_database_url
+              DATABASES = {"default": dj_database_url.parse(DATABASE_URL)}
+          if DATABASES["default"]["ENGINE"] in (
+              "django.db.backends.postgresql",
+              "django.db.backends.postgresql_psycopg2",
+          ):
+              DATABASES["default"]["ENGINE"] = "django.contrib.gis.db.backends.postgis"
+
+          # Hosts/CSRF for reverse proxy
+          ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "").split(",") if h.strip()]
+          _csrf = [c.strip() for c in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",") if c.strip()]
+          if _csrf:
+              CSRF_TRUSTED_ORIGINS = _csrf
+
+          # Static & media
+          STATIC_ROOT = "/opt/nexappcontroller/static"
+          MEDIA_ROOT = "/opt/nexappcontroller/media"
+          STATIC_URL = "/static/"
+          MEDIA_URL = "/media/"
+
+          # HTTPS behind Nginx
+          SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+          USE_X_FORWARDED_HOST = True
+          SECURE_SSL_REDIRECT = True if os.getenv("DJANGO_DEBUG", "False") == "False" else False
+
+
+    - name: Install runtime pip deps (db url + driver + asgi)
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/pip install --upgrade --no-cache-dir dj-database-url psycopg2-binary uvicorn[standard]"
+      become_user: "{{ app_user }}"
+      tags: [deploy]
+
+    - name: Pin Django/DRF (+filter) for OpenWISP compatibility
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/pip install --upgrade --no-cache-dir --force-reinstall 'Django>=4.2,<4.3' 'djangorestframework==3.14.0' 'django-filter<24.0'"
+      become_user: "{{ app_user }}"
+      tags: [deploy]
+
+
+    # --- Django commands -------------------------------------------------------
+    - name: Run Django migrations
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/python manage.py migrate --noinput"
+        chdir: "{{ django_project_dir }}"
+      environment: "{{ env_vars | combine({'DJANGO_SETTINGS_MODULE': runtime_settings_module}) }}"
+      become_user: "{{ app_user }}"
+      tags: [deploy]
+
+    - name: Collect static
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/python manage.py collectstatic --noinput"
+        chdir: "{{ django_project_dir }}"
+      environment: "{{ env_vars | combine({'DJANGO_SETTINGS_MODULE': runtime_settings_module}) }}"
+      become_user: "{{ app_user }}"
+      tags: [deploy]
+
+    # --- Gunicorn systemd (ASGI) ----------------------------------------------
+    - name: Install systemd service for gunicorn
+      ansible.builtin.template:
+        src: "templates/gunicorn.service.j2"
+        dest: "/etc/systemd/system/{{ app_name }}.service"
+        mode: "0644"
+
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Enable & restart app service
+      ansible.builtin.systemd:
+        name: "{{ app_name }}"
+        enabled: true
+        state: restarted
+      tags: [deploy]
+
+    # --- Nginx -----------------------------------------------------------------
+    - name: Configure nginx site
+      ansible.builtin.template:
+        src: "templates/nginx.conf.j2"
+        dest: "/etc/nginx/sites-available/{{ app_name }}"
+        mode: "0644"
+
+    - name: Enable nginx site
+      ansible.builtin.file:
+        src: "/etc/nginx/sites-available/{{ app_name }}"
+        dest: "/etc/nginx/sites-enabled/{{ app_name }}"
+        state: link
+        force: true
+
+    - name: Remove default nginx site
+      ansible.builtin.file:
+        path: "/etc/nginx/sites-enabled/default"
+        state: absent
+
+    - name: Ensure /etc/nginx/ssl exists
+      ansible.builtin.file:
+        path: /etc/nginx/ssl
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create self-signed private key (if missing)
+      ansible.builtin.command:
+        cmd: openssl genrsa -out /etc/nginx/ssl/selfsigned.key 2048
+        creates: /etc/nginx/ssl/selfsigned.key
+
+    - name: Create self-signed certificate (if missing)
+      ansible.builtin.command:
+        cmd: >
+          openssl req -x509 -new -nodes
+          -key /etc/nginx/ssl/selfsigned.key
+          -sha256 -days 365
+          -out /etc/nginx/ssl/selfsigned.crt
+          -subj "/CN={{ domain_name }}"
+        creates: /etc/nginx/ssl/selfsigned.crt
+
+    - name: Test nginx config
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Restart nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: restarted
+        enabled: true
+
+    # --- OPTIONAL: Celery (enable if needed) ----------------------------------
+    - name: Create Celery worker unit
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ app_name }}-celery.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Celery Worker for {{ app_name }}
+          After=network.target {{ app_name }}.service
+          [Service]
+          Type=simple
+          User={{ app_user }}
+          Group={{ app_group }}
+          WorkingDirectory={{ django_project_dir }}
+          EnvironmentFile={{ env_dir }}/{{ app_name }}.env
+          ExecStart={{ venv_dir }}/bin/celery -A {{ celery_app }} worker -l info
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+      when: enable_celery
+
+    - name: Create Celery beat unit
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ app_name }}-celerybeat.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Celery Beat for {{ app_name }}
+          After=network.target {{ app_name }}.service
+          [Service]
+          Type=simple
+          User={{ app_user }}
+          Group={{ app_group }}
+          WorkingDirectory={{ django_project_dir }}
+          EnvironmentFile={{ env_dir }}/{{ app_name }}.env
+          ExecStart={{ venv_dir }}/bin/celery -A {{ celery_app }} beat -l info
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+      when: enable_celery
+
+    - name: Reload systemd (celery)
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: enable_celery
+
+    - name: Enable Celery services
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - "{{ app_name }}-celery"
+        - "{{ app_name }}-celerybeat"
+      when: enable_celery

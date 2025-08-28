@@ -1,0 +1,51 @@
+app_name: "nexappcontroller"
+app_user: "nexappcontroller"
+app_group: "www-data"
+
+repo_url: "git@github.com:Insatroute/openwisp-controller.git"
+repo_branch: "main"
+
+app_dir: "/opt/nexappcontroller"
+src_dir: "/opt/nexappcontroller/src"
+venv_dir: "/opt/nexappcontroller/env"
+run_dir: "/opt/nexappcontroller/run"
+log_dir: "/opt/nexappcontroller/logs"
+env_dir: "/etc/nexappcontroller"
+
+domain_name: "3.111.114.217"
+listen_port: 8000
+
+# ASGI entrypoint (Gunicorn + Uvicorn workers)
+asgi_module: "tests.openwisp2.asgi:application"
+gunicorn_workers: 3
+
+# Runtime env for Django & services
+env_vars:
+  DJANGO_SECRET_KEY: "fn)t*+$)ugeyip6-#txyy$5wf2ervc0d2n#h)qb)y5@ly$t*@w"
+  DJANGO_DEBUG: "False"
+  ALLOWED_HOSTS: "3.111.114.217,localhost,127.0.0.1"
+  CSRF_TRUSTED_ORIGINS: "https://3.111.114.217"
+  DATABASE_URL: "postgres://nexappuser:admin@127.0.0.1:5432/nexappdb"
+  CELERY_BROKER_URL: "redis://127.0.0.1:6379/0"
+  CELERY_RESULT_BACKEND: "redis://127.0.0.1:6379/1"
+
+# If you plan to run Celery worker/beat, flip this to true and set celery_app accordingly.
+enable_celery: false
+celery_app: "tests.openwisp2"
+
+# All extra OpenWISP/related repos you want to install from your forks (via SSH)
+# NOTE: openwisp-controller is installed from your local src_dir (-e) so it's not listed here.
+vcs_repos:
+  - "git+ssh://git@github.com/Insatroute/openwisp-firmware-upgrader.git@master#egg=openwisp_firmware_upgrader"
+  - "git+ssh://git@github.com/Insatroute/openwisp-ipam.git@main#egg=openwisp_ipam"
+  - "git+ssh://git@github.com/Insatroute/openwisp-monitoring.git@main#egg=openwisp_monitoring"
+  - "git+ssh://git@github.com/Insatroute/openwisp-network-topology.git@main#egg=openwisp_network_topology"
+  - "git+ssh://git@github.com/Insatroute/openwisp-notifications.git@main#egg=openwisp_notifications"
+  - "git+ssh://git@github.com/Insatroute/openwisp-radius.git@main#egg=openwisp_radius"
+  - "git+ssh://git@github.com/Insatroute/openwisp-users.git@main#egg=openwisp_users"
+  - "git+ssh://git@github.com/Insatroute/openwisp-utils.git@main#egg=openwisp_utils"
+  - "git+ssh://git@github.com/Insatroute/netdiff.git@main#egg=netdiff"
+  - "git+ssh://git@github.com/Insatroute/netjsonconfig.git@main#egg=netjsonconfig"
+  - "git+ssh://git@github.com/Insatroute/django-x509.git@main#egg=django_x509"
+  - "git+ssh://git@github.com/Insatroute/django-rest-framework-gis.git@main#egg=djangorestframework_gis"
+  - "git+ssh://git@github.com/Insatroute/django-loci.git@main#egg=django_loci"

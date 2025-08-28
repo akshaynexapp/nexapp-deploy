@@ -1,0 +1,25 @@
+[Unit]
+Description=Gunicorn (ASGI) for nexappcontroller
+After=network.target
+
+[Service]
+# Make sure Python can import the project package
+Environment=PYTHONPATH=/opt/nexappcontroller/src
+Environment=DJANGO_SETTINGS_MODULE=tests.nxc_runtime_settings
+Environment=NXC_SKIP_CELERY_IMPORT=1
+
+# Spatialite path so checks/migrations don’t explode later
+Environment="SPATIALITE_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/mod_spatialite.so"
+# Run from the tests package root so relative imports work
+WorkingDirectory=/opt/nexappcontroller/src/tests
+# (optional) if you prefer, you can also add --chdir instead of WorkingDirectory
+# ExecStart=... --chdir /opt/nexappcontroller/src/tests ...
+
+# Gunicorn command
+ExecStart=/opt/nexappcontroller/env/bin/gunicorn \
+  --workers 3 --worker-class uvicorn.workers.UvicornWorker \
+  --bind 127.0.0.1:8000 tests.nxc_asgi:application
+
+
+[Install]
+WantedBy=multi-user.target
