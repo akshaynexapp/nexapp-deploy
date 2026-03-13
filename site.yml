@@ -277,11 +277,23 @@
       become_user: "{{ app_user }}"
       tags: [deploy]
 
+    - name: Install needed Python packages
+      pip:
+        name:
+          - "celery>=5"
+          - "django-celery-beat>=2.6"
+          # - "django-celery-results>=2.5"  # optional if you also use results backend
+        virtualenv: /opt/nexappcontroller/env
+        virtualenv_python: python3
+
+
     - name: Install openwisp-controller from source (editable)
       ansible.builtin.command:
         cmd: "{{ venv_dir }}/bin/pip install -e {{ src_dir }}"
       become_user: "{{ app_user }}"
       tags: [deploy]
+
+
 
     # --- Runtime settings shim -------------------------------------------------
     - name: Create runtime settings (imports tests.openwisp2.settings)
@@ -334,6 +346,18 @@
         cmd: "{{ venv_dir }}/bin/pip install --upgrade --no-cache-dir --force-reinstall 'Django>=4.2,<4.3' 'djangorestframework==3.14.0' 'django-filter<24.0'"
       become_user: "{{ app_user }}"
       tags: [deploy]
+
+    - name: Ensure correct Django and dependencies are installed
+      pip:
+        name:
+          - "Django==4.2.15"
+          - "djangorestframework>=3.14,<3.15"
+          - "django-filter>=23.5,<24"
+          - "celery>=5.3"
+          - "django-celery-beat>=2.6"
+        virtualenv: /opt/nexappcontroller/env
+        virtualenv_python: python3
+
 
 
     # --- Django commands -------------------------------------------------------
@@ -423,45 +447,143 @@
         state: restarted
         enabled: true
 
-    # --- OPTIONAL: Celery (enable if needed) ----------------------------------
-    - name: Create Celery worker unit
+        # --- OPTIONAL: Celery (updated to your units) ------------------------------
+    - name: Ensure Celery log directory exists
+      ansible.builtin.file:
+        path: /opt/nexappcontroller/logs
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0755"
+      when: enable_celery
+
+    - name: Ensure /etc/nexappcontroller exists
+      ansible.builtin.file:
+        path: /etc/nexappcontroller
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: enable_celery
+
+    - name: Keep existing env but expose it at /etc/nexappcontroller/env.conf (symlink)
+      ansible.builtin.file:
+        src: "{{ env_dir }}/{{ app_name }}.env"
+        dest: /etc/nexappcontroller/env.conf
+        state: link
+      when: enable_celery
+
+    - name: Install systemd unit (general worker)
       ansible.builtin.copy:
         dest: "/etc/systemd/system/{{ app_name }}-celery.service"
         mode: "0644"
         content: |
           [Unit]
-          Description=Celery Worker for {{ app_name }}
-          After=network.target {{ app_name }}.service
+          Description=Celery Worker (general) for NexappController
+          After=network.target redis-server.service
+
           [Service]
-          Type=simple
           User={{ app_user }}
           Group={{ app_group }}
-          WorkingDirectory={{ django_project_dir }}
-          EnvironmentFile={{ env_dir }}/{{ app_name }}.env
-          ExecStart={{ venv_dir }}/bin/celery -A {{ celery_app }} worker -l info
+          WorkingDirectory=/opt/nexappcontroller/src/tests
+          Environment=PYTHONPATH=/opt/nexappcontroller/src
+          Environment=DJANGO_SETTINGS_MODULE=tests.nxc_runtime_settings
+          Environment="SPATIALITE_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/mod_spatialite.so"
+          EnvironmentFile=-/etc/nexappcontroller/env.conf
+
+          ExecStart=/opt/nexappcontroller/env/bin/celery -A openwisp2 worker -l info \
+            -O fair --concurrency=1 --prefetch-multiplier=10 \
+            -n worker@%%h
+
           Restart=always
+          RestartSec=5
+          TimeoutStopSec=600
+      when: enable_celery
+
+    - name: Install systemd unit (network queue)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ app_name }}-celery-network.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Celery Worker (network queue) for NexappController
+          After=network.target redis-server.service
+
+          [Service]
+          User={{ app_user }}
+          Group={{ app_group }}
+          WorkingDirectory=/opt/nexappcontroller/src/tests
+          Environment=PYTHONPATH=/opt/nexappcontroller/src
+          Environment=DJANGO_SETTINGS_MODULE=tests.nxc_runtime_settings
+          Environment="SPATIALITE_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/mod_spatialite.so"
+          EnvironmentFile=-/etc/nexappcontroller/env.conf
+
+          ExecStart=/opt/nexappcontroller/env/bin/celery -A openwisp2 worker -l info \
+            --queues network -O fair --concurrency=1 --prefetch-multiplier=10 \
+            -n network@%%h
+
+          Restart=always
+          RestartSec=5
+          TimeoutStopSec=600
+      when: enable_celery
+
+    - name: Install systemd unit (monitoring queue)
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ app_name }}-celery-monitoring.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Celery Worker (monitoring) for nexappcontroller
+          After=network.target redis-server.service
+
+          [Service]
+          User={{ app_user }}
+          Group={{ app_group }}
+          WorkingDirectory=/opt/nexappcontroller/src/tests
+
+          Environment=PYTHONPATH=/opt/nexappcontroller/src
+          Environment=DJANGO_SETTINGS_MODULE=tests.nxc_runtime_settings
+          Environment=PATH=/opt/nexappcontroller/env/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          EnvironmentFile=-/etc/nexappcontroller/env.conf
+
+          ExecStart=/opt/nexappcontroller/env/bin/celery -A openwisp2 worker \
+            -Q monitoring -n monitoring_worker@%%h -l info
+
+          StandardOutput=append:/opt/nexappcontroller/logs/celery-monitoring.log
+          StandardError=append:/opt/nexappcontroller/logs/celery-monitoring.log
+
+          Restart=always
+          RestartSec=5
+          TimeoutStopSec=600
+
           [Install]
           WantedBy=multi-user.target
       when: enable_celery
 
-    - name: Create Celery beat unit
+    - name: Install systemd unit (beat)
       ansible.builtin.copy:
-        dest: "/etc/systemd/system/{{ app_name }}-celerybeat.service"
+        dest: "/etc/systemd/system/{{ app_name }}-celery-beat.service"
         mode: "0644"
         content: |
           [Unit]
-          Description=Celery Beat for {{ app_name }}
-          After=network.target {{ app_name }}.service
+          Description=Celery Beat Scheduler for NexappController
+          After=network.target redis-server.service
+
           [Service]
-          Type=simple
           User={{ app_user }}
           Group={{ app_group }}
-          WorkingDirectory={{ django_project_dir }}
-          EnvironmentFile={{ env_dir }}/{{ app_name }}.env
-          ExecStart={{ venv_dir }}/bin/celery -A {{ celery_app }} beat -l info
+          WorkingDirectory=/opt/nexappcontroller/src/tests
+          Environment=PYTHONPATH=/opt/nexappcontroller/src
+          Environment=DJANGO_SETTINGS_MODULE=tests.nxc_runtime_settings
+          Environment="SPATIALITE_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/mod_spatialite.so"
+          EnvironmentFile=-/etc/nexappcontroller/env.conf
+
+          ExecStart=/opt/nexappcontroller/env/bin/celery -A openwisp2 beat -l info \
+            --scheduler django_celery_beat.schedulers:DatabaseScheduler
+
           Restart=always
-          [Install]
-          WantedBy=multi-user.target
+          RestartSec=5
+          TimeoutStopSec=600
       when: enable_celery
 
     - name: Reload systemd (celery)
@@ -469,12 +591,14 @@
         daemon_reload: true
       when: enable_celery
 
-    - name: Enable Celery services
+    - name: Enable & (re)start Celery services
       ansible.builtin.systemd:
         name: "{{ item }}"
         enabled: true
-        state: started
+        state: restarted
       loop:
         - "{{ app_name }}-celery"
-        - "{{ app_name }}-celerybeat"
+        - "{{ app_name }}-celery-network"
+        - "{{ app_name }}-celery-monitoring"
+        - "{{ app_name }}-celery-beat"
       when: enable_celery

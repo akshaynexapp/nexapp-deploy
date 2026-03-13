@@ -1,0 +1,206 @@
+---
+- hosts: prod
+  become: yes
+  vars_files:
+    - inventories/prod/group_vars/prod_redeploy.yml
+    - inventories/prod/group_vars/vault.yml
+
+  vars:
+     auto_create_migrations: false
+     runtime_settings_module: "openwisp2.postgresql_settings"
+
+  handlers:
+    - name: restart_app
+      systemd:
+        name: nexappcontroller.service
+        state: restarted
+      listen: "app_changed"
+
+    - name: restart_celery
+      systemd:
+        name: nexappcontroller-celery.service
+        state: restarted
+      listen: "app_changed"
+      when: enable_celery | default(false)
+
+  tasks:
+    - name: Ensure project directory exists
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0755"
+
+    - name: Ensure .ssh dir for app user
+      file:
+        path: "/home/{{ app_user }}/.ssh"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0700"
+
+    - name: Install GitHub deploy key (from vault)
+      copy:
+        content: "{{ git_deploy_key_b64 | b64decode }}"
+        dest: "/home/{{ app_user }}/.ssh/id_ed25519"
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0600"
+
+    - name: Add github.com to known_hosts for app user
+      known_hosts:
+        path: "/home/{{ app_user }}/.ssh/known_hosts"
+        name: "github.com"
+        key: "{{ lookup('pipe', 'ssh-keyscan -t rsa,ecdsa,ed25519 github.com 2>/dev/null') }}"
+        state: present
+      become_user: "{{ app_user }}"
+
+    - name: Update project code (git pull)
+      git:
+        repo: "{{ repo_url }}"
+        version: "{{ repo_branch }}"
+        dest: "{{ src_dir }}"
+        update: yes
+        force: yes
+        accept_hostkey: yes
+        key_file: "/home/{{ app_user }}/.ssh/id_ed25519"
+      become_user: "{{ app_user }}"
+      register: git_update
+      notify: app_changed
+
+    - name: Upgrade pip/setuptools/wheel
+      pip:
+        name: [pip, setuptools, wheel]
+        state: latest
+        virtualenv: "{{ venv_dir }}"
+        virtualenv_command: "python3 -m venv"
+      register: pip_base
+      notify: app_changed
+
+    - name: Install app in editable mode (-e)
+      pip:
+        name: "{{ src_dir }}"
+        state: present
+        editable: yes
+        virtualenv: "{{ venv_dir }}"
+      register: pip_editable
+      notify: app_changed
+
+    - name: Install/upgrade VCS dependencies (public HTTPS)
+      pip:
+        name: "{{ vcs_repos_https }}"
+        state: forcereinstall
+        virtualenv: "{{ venv_dir }}"
+      become_user: "{{ app_user }}"
+      register: pip_vcs
+      notify: app_changed
+      when: vcs_repos | length > 0
+
+    - name: Check for missing Django migrations (dry-run)
+      command: "{{ venv_dir }}/bin/python manage.py makemigrations --check --dry-run"
+      args:
+        chdir: "{{ src_dir }}/tests"
+      environment: "{{ env_vars | combine({
+          'PYTHONPATH': src_dir,
+          'DJANGO_SETTINGS_MODULE': 'openwisp2.postgresql_settings',
+          'SPATIALITE_LIBRARY_PATH': '/usr/lib/x86_64-linux-gnu/mod_spatialite.so'
+        }) }}"
+      become_user: "{{ app_user }}"
+      register: makemigrations_check
+      # makemigrations --check returns nonzero if migrations are needed.
+      changed_when: false
+      failed_when: (auto_create_migrations | default(false)) | ternary(false, makemigrations_check.rc != 0)
+
+    - name: Generate missing migrations (only if enabled)
+      command: "{{ venv_dir }}/bin/python manage.py makemigrations"
+      args:
+        chdir: "{{ src_dir }}/tests"
+      environment: "{{ env_vars | combine({
+          'PYTHONPATH': src_dir,
+          'DJANGO_SETTINGS_MODULE': 'openwisp2.postgresql_settings',
+          'SPATIALITE_LIBRARY_PATH': '/usr/lib/x86_64-linux-gnu/mod_spatialite.so'
+        }) }}"
+      become_user: "{{ app_user }}"
+      when: (auto_create_migrations | default(false)) and (makemigrations_check.rc != 0)
+      register: makemigrations_out
+      notify: app_changed
+
+
+    - name: Run Django migrations
+      command: "{{ venv_dir }}/bin/python manage.py migrate --noinput"
+      args:
+        chdir: "{{ src_dir }}/tests"
+      environment: "{{ env_vars | combine({
+          'PYTHONPATH': src_dir,
+          'DJANGO_SETTINGS_MODULE': 'openwisp2.postgresql_settings',
+          'SPATIALITE_LIBRARY_PATH': '/usr/lib/x86_64-linux-gnu/mod_spatialite.so'
+        }) }}"
+      become_user: "{{ app_user }}"
+      register: migrate_out
+      changed_when: "'No migrations to apply' not in migrate_out.stdout"
+      notify: app_changed
+
+    # - name: Collect static files
+    #   command: "{{ venv_dir }}/bin/python manage.py collectstatic --noinput"
+    #   args:
+    #     chdir: "{{ src_dir }}/tests"
+    #   environment: "{{ env_vars | combine({
+    #       'PYTHONPATH': src_dir,
+    #       'DJANGO_SETTINGS_MODULE': 'tests.nxc_runtime_settings',
+    #       'SPATIALITE_LIBRARY_PATH': '/usr/lib/x86_64-linux-gnu/mod_spatialite.so'
+    #     }) }}"
+    #   become_user: "{{ app_user }}"
+    #   register: collect_out
+    #   changed_when: "'0 static files copied' not in collect_out.stdout"
+    #   notify: app_changed
+
+    # --- Locate manage.py & settings ------------------------------------------
+    - name: Locate manage.py
+      ansible.builtin.find:
+        paths: "{{ src_dir }}"
+        patterns: "manage.py"
+        file_type: file
+        recurse: true
+      register: managepy_search
+
+    - name: Fail if manage.py not found
+      ansible.builtin.fail:
+        msg: "manage.py not found under {{ src_dir }}"
+      when: managepy_search.matched|int == 0
+    - name: Set django_project_dir fact
+      ansible.builtin.set_fact:
+        django_project_dir: "{{ managepy_search.files[0].path | dirname }}"
+
+    - name: Ensure STATIC_ROOT directory exists
+      ansible.builtin.file:
+        path: "/opt/nexappcontroller/static"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0755"
+
+
+    - name: Collect static
+      ansible.builtin.command:
+        cmd: "{{ venv_dir }}/bin/python manage.py collectstatic --noinput"
+        chdir: "{{ django_project_dir }}"
+      environment: "{{ env_vars | combine({'DJANGO_SETTINGS_MODULE': 'openwisp2.postgresql_settings'}) }}"
+      become_user: "{{ app_user }}"
+      register: collect_out
+      changed_when: >
+        ('0 static files copied' not in collect_out.stdout) or
+        ('0 static files copied' not in collect_out.stderr)
+      notify: app_changed
+      tags: [deploy]
+
+    # Optional: print what changed
+    - name: Debug change summary
+      debug:
+        msg:
+          - "git update changed={{ git_update.changed | default(false) }}"
+          - "pip base changed={{ pip_base.changed | default(false) }}"
+          - "pip editable changed={{ pip_editable.changed | default(false) }}"
+          - "pip vcs changed={{ pip_vcs.changed | default(false) if pip_vcs is defined else 'n/a' }}"
+          - "migrate changed={{ migrate_out.changed | default(false) }}"
+          - "collectstatic changed={{ collect_out.changed | default(false) }}"

@@ -1,0 +1,28 @@
+#GNU nano 7.2 /etc/systemd/system/nexappcontroller-celery.service                                               
+# /etc/systemd/system/nexappcontroller-celery.service
+[Unit]
+Description=Celery Worker for nexappcontroller
+After=network.target redis-server.service
+
+[Service]
+User=nexappcontroller
+Group=nexappcontroller
+WorkingDirectory=/opt/nexappcontroller/src/tests
+
+# Shared environment
+Environment=PYTHONPATH=/opt/nexappcontroller/src
+Environment=DJANGO_SETTINGS_MODULE=tests.nxc_runtime_settings
+Environment="SPATIALITE_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/mod_spatialite.so"
+EnvironmentFile=-/etc/nexappcontroller/env.conf
+# IMPORTANT: do NOT set NXC_SKIP_CELERY_IMPORT for the worker
+# Environment=NXC_SKIP_CELERY_IMPORT=1   <-- leave this OUT
+
+ExecStart=/opt/nexappcontroller/env/bin/celery -A openwisp2 worker -l info
+Restart=always
+RestartSec=5
+TimeoutStopSec=600
+
+[Install]
+WantedBy=multi-user.target
+
+

@@ -1,0 +1,101 @@
+---
+- hosts: prod
+  become: yes
+  vars_files:
+    - prod.yml   # load your full environment config
+    - inventories/prod/group_vars/vault.yml
+
+  tasks:
+    - name: Ensure project directory exists
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+
+    - name: Update code from Git
+      git:
+        repo: "{{ repo_url }}"
+        version: "{{ repo_branch }}"
+        dest: "{{ src_dir }}"
+        update: yes
+        force: yes
+        accept_hostkey: yes
+      become_user: "{{ app_user }}"
+
+    - name: Upgrade pip/setuptools/wheel
+      pip:
+        name:
+          - pip
+          - setuptools
+          - wheel
+        state: latest
+        virtualenv: "{{ venv_dir }}"
+        virtualenv_command: python3 -m venv
+
+    - name: Install app in editable mode
+      pip:
+        name: "{{ src_dir }}"
+        state: present
+        editable: yes
+        virtualenv: "{{ venv_dir }}"
+
+
+    - name: Ensure .ssh dir for app user
+      file:
+        path: "/home/{{ app_user }}/.ssh"
+        state: directory
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0700"
+
+    - name: Install GitHub deploy key
+      copy:
+        content: "{{ git_deploy_key_b64 | b64decode }}"
+        dest: "/home/{{ app_user }}/.ssh/id_ed25519"
+        owner: "{{ app_user }}"
+        group: "{{ app_group }}"
+        mode: "0600"
+
+    - name: Add github.com to known_hosts
+      known_hosts:
+        path: "/home/{{ app_user }}/.ssh/known_hosts"
+        name: "github.com"
+        key: "{{ lookup('pipe', 'ssh-keyscan -t rsa,ecdsa,ed25519 github.com 2>/dev/null') }}"
+        state: present
+      become_user: "{{ app_user }}"
+
+
+    - name: Install/upgrade VCS dependencies
+      pip:
+        name: "{{ vcs_repos }}"
+        state: latest
+        virtualenv: "{{ venv_dir }}"
+      environment:
+        GIT_SSH_COMMAND: "ssh -i /home/{{ app_user }}/.ssh/id_github_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+      become_user: "{{ app_user }}"
+
+
+    - name: Run Django migrations
+      command: >
+        {{ venv_dir }}/bin/python manage.py migrate --noinput
+      args:
+        chdir: "{{ src_dir }}/tests"
+      environment: "{{ env_vars }}"
+      become_user: "{{ app_user }}"
+
+    - name: Collect static files
+      command: >
+        {{ venv_dir }}/bin/python manage.py collectstatic --noinput
+      args:
+        chdir: "{{ src_dir }}/tests"
+      environment: "{{ env_vars }}"
+      become_user: "{{ app_user }}"
+
+    - name: Restart app services (no nginx)
+      systemd:
+        name: "{{ item }}"
+        state: restarted
+      with_items:
+        - nexappcontroller.service
+        - nexappcontroller-celery.service
