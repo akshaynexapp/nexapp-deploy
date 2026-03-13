@@ -1,2 +1,4 @@
 .env
 inventories/prod/hosts.ini
+github_deploy_key
+github_deploy_key.pub
